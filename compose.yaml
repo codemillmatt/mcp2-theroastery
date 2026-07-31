@@ -1,0 +1,68 @@
+services:
+  roastery:
+    image: roastery-server:local
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+        WORKDIR /src
+        COPY src/Roastery.Server/Roastery.Server.csproj src/Roastery.Server/
+        RUN dotnet restore src/Roastery.Server/Roastery.Server.csproj
+        COPY src/Roastery.Server/ src/Roastery.Server/
+        RUN dotnet publish src/Roastery.Server/Roastery.Server.csproj \
+            --configuration Release \
+            --no-restore \
+            --output /app
+
+        FROM mcr.microsoft.com/dotnet/aspnet:10.0
+        WORKDIR /app
+        COPY --from=build /app .
+        ENV ASPNETCORE_HTTP_PORTS=8080
+        ENTRYPOINT ["dotnet", "Roastery.Server.dll"]
+    deploy:
+      replicas: 3
+    environment:
+      RequestState__SigningKey: ${REQUEST_STATE_SIGNING_KEY:?Set REQUEST_STATE_SIGNING_KEY to at least 32 characters}
+
+  proxy:
+    image: haproxy:3.2-alpine
+    depends_on:
+      - roastery
+    ports:
+      - "8080:8080"
+    configs:
+      - source: haproxy
+        target: /usr/local/etc/haproxy/haproxy.cfg
+
+configs:
+  haproxy:
+    content: |
+      global
+        log stdout format raw local0
+
+      defaults
+        log global
+        mode http
+        option httplog
+        option redispatch
+        retries 2
+        timeout connect 5s
+        timeout client 30s
+        timeout server 30s
+
+      resolvers docker
+        nameserver dns 127.0.0.11:53
+        resolve_retries 3
+        timeout resolve 1s
+        timeout retry 1s
+        hold valid 1s
+
+      backend roastery_servers
+        balance roundrobin
+        option httpchk GET /
+        http-check expect status 200
+        server-template roastery 3 roastery:8080 check resolvers docker init-addr libc,none
+
+      frontend mcp
+        bind *:8080
+        default_backend roastery_servers
