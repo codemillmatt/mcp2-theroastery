@@ -82,7 +82,7 @@ internal sealed class RoasteryTools(
         var stage = ReadRequiredString(state, "stage");
         return stage switch
         {
-            "choose-sku" => ContinueAfterSkuChoice(context, state),
+            "choose-sku" => ContinueAfterSkuChoice(server, context, state),
             "confirm-price" => ContinueAfterPriceConfirmation(context, state),
             "choose-substitute" => ContinueAfterSubstitution(context, state),
             _ => throw new McpException($"Unknown requestState stage '{stage}'."),
@@ -202,6 +202,12 @@ internal sealed class RoasteryTools(
     {
         var product = catalog.FindBySku(requestedSku)
             ?? throw new McpException($"Catalog SKU '{requestedSku}' does not exist.");
+        var previousPurchase = history.FindLastPurchase(customerId, product.Sku);
+        if (previousPurchase is null && product.Sku != SubstituteSku)
+        {
+            throw new McpException(
+                $"SKU '{requestedSku}' is neither a previous purchase nor the offered substitute.");
+        }
 
         if (!product.InStock)
         {
@@ -215,7 +221,6 @@ internal sealed class RoasteryTools(
                 $"Served by instance: {instance.Id}";
         }
 
-        var previousPurchase = history.FindLastPurchase(customerId, product.Sku);
         if (previousPurchase is not null)
         {
             var priceDelta = Math.Abs(product.Price - previousPurchase.PricePaid)
@@ -244,6 +249,7 @@ internal sealed class RoasteryTools(
     }
 
     private string ContinueAfterSkuChoice(
+        McpServer server,
         RequestContext<CallToolRequestParams> context,
         JsonElement stateElement)
     {

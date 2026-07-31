@@ -88,7 +88,6 @@ internal sealed class OrderHistoryService
 internal sealed class OrderService
 {
     private readonly ConcurrentDictionary<string, PlacedOrder> _orders = new();
-    private int _nextOrderNumber;
 
     public PlacedOrder Place(
         string customerId,
@@ -96,7 +95,7 @@ internal sealed class OrderService
         int quantity,
         decimal quotedUnitPrice)
     {
-        var orderId = $"ord_{Interlocked.Increment(ref _nextOrderNumber):D4}";
+        var orderId = $"ord_{Guid.NewGuid():N}";
         var order = new PlacedOrder(orderId, customerId, product.Sku, quantity, quotedUnitPrice);
         _orders[orderId] = order;
         return order;
