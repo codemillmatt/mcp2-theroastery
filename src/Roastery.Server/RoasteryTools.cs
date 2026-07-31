@@ -13,7 +13,8 @@ internal sealed class RoasteryTools(
     OrderHistoryService history,
     OrderService orders,
     RequestStateProtector requestStateProtector,
-    InstanceInfo instance)
+    InstanceInfo instance,
+    ILogger<RoasteryTools> logger)
 {
     private const decimal PriceChangeThreshold = 0.05m;
     private const string SubstituteSku = "COL-HUILA-12";
@@ -70,7 +71,11 @@ internal sealed class RoasteryTools(
 
         if (string.IsNullOrWhiteSpace(context.Params.RequestState))
         {
-            return BeginReorder(quantity);
+            return BeginReorder(
+                server,
+                quantity,
+                sku,
+                acceptPriceChange);
         }
 
         var state = requestStateProtector.Unprotect(context.Params.RequestState);
@@ -84,9 +89,28 @@ internal sealed class RoasteryTools(
         };
     }
 
-    private string BeginReorder(int quantity)
+    private string BeginReorder(
+        McpServer server,
+        int quantity,
+        string? requestedSku,
+        bool? acceptPriceChange)
     {
+        logger.LogInformation(
+            "Client {ClientName} negotiated MCP {ProtocolVersion}; MRTR supported: {MrtrSupported}",
+            server.ClientInfo?.Name ?? "unknown",
+            server.NegotiatedProtocolVersion ?? "unknown",
+            server.IsMrtrSupported);
+
         var customerId = OrderHistoryService.SeedCustomerId;
+        if (!string.IsNullOrWhiteSpace(requestedSku))
+        {
+            return ReorderExactSku(
+                customerId,
+                requestedSku,
+                quantity,
+                acceptPriceChange);
+        }
+
         var candidates = history.GetForCustomer(customerId)
             .Select(purchase => purchase.Sku)
             .Distinct(StringComparer.Ordinal)
@@ -100,6 +124,31 @@ internal sealed class RoasteryTools(
         if (candidates.Count == 1)
         {
             return $"Served by instance: {instance.Id}\nOnly one previous purchase matched: {candidates[0].Product.Sku}.";
+        }
+
+        if (!server.IsMrtrSupported)
+        {
+            var guidance = new StringBuilder()
+                .AppendLine(
+                    $"Served by instance: {instance.Id}")
+                .AppendLine(
+                    $"This stateless client negotiated MCP " +
+                    $"{server.NegotiatedProtocolVersion ?? "unknown"} and cannot complete MRTR.")
+                .AppendLine("I found these matching SKUs:");
+            foreach (var candidate in candidates)
+            {
+                guidance.Append("- ")
+                    .Append(candidate.Product.Sku)
+                    .Append(": ")
+                    .AppendLine(FormatSkuChoice(candidate.Product, candidate.Purchase));
+            }
+
+            return guidance
+                .AppendLine("Resend reorder with the chosen sku.")
+                .Append(
+                    "If the response reports a price change, resend again with " +
+                    "acceptPriceChange=true to place the order.")
+                .ToString();
         }
 
         var requestState = requestStateProtector.Protect(
@@ -143,6 +192,55 @@ internal sealed class RoasteryTools(
                 ["skuChoice"] = InputRequest.ForElicitation(elicitation),
             },
             requestState);
+    }
+
+    private string ReorderExactSku(
+        string customerId,
+        string requestedSku,
+        int quantity,
+        bool? acceptPriceChange)
+    {
+        var product = catalog.FindBySku(requestedSku)
+            ?? throw new McpException($"Catalog SKU '{requestedSku}' does not exist.");
+
+        if (!product.InStock)
+        {
+            var substitute = catalog.FindBySku(SubstituteSku)
+                ?? throw new InvalidOperationException($"Seed SKU '{SubstituteSku}' is missing.");
+            return
+                $"{product.Name} ({product.Sku}) is out of stock.\n" +
+                $"Resend with sku=\"{substitute.Sku}\" to order " +
+                $"{substitute.Name} at {RoasteryFormatting.Money(substitute.Price)}, " +
+                "or do not resend to cancel.\n" +
+                $"Served by instance: {instance.Id}";
+        }
+
+        var previousPurchase = history.FindLastPurchase(customerId, product.Sku);
+        if (previousPurchase is not null)
+        {
+            var priceDelta = Math.Abs(product.Price - previousPurchase.PricePaid)
+                / previousPurchase.PricePaid;
+            if (priceDelta > PriceChangeThreshold)
+            {
+                if (acceptPriceChange is null)
+                {
+                    return
+                        $"{product.Sku} now costs {RoasteryFormatting.Money(product.Price)}; " +
+                        $"the customer previously paid " +
+                        $"{RoasteryFormatting.Money(previousPurchase.PricePaid)}.\n" +
+                        "Resend with the same sku and acceptPriceChange=true to place the order, " +
+                        "or acceptPriceChange=false to decline.\n" +
+                        $"Served by instance: {instance.Id}";
+                }
+
+                if (acceptPriceChange is false)
+                {
+                    return Stopped("the customer declined the new price");
+                }
+            }
+        }
+
+        return PlaceOrder(customerId, product, quantity, product.Price);
     }
 
     private string ContinueAfterSkuChoice(
