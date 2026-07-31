@@ -7,6 +7,7 @@ builder.Services.AddSingleton<CatalogService>();
 builder.Services.AddSingleton<OrderHistoryService>();
 builder.Services.AddSingleton<OrderService>();
 builder.Services.AddSingleton<InstanceInfo>();
+builder.Services.AddSingleton<RequestStateProtector>();
 
 builder.Services
     .AddMcpServer(options =>

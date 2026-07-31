@@ -1,5 +1,9 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using ModelContextProtocol;
 
 namespace Roastery.Server;
 
@@ -20,6 +24,12 @@ internal sealed record PlacedOrder(
     string Sku,
     int Quantity,
     decimal UnitPrice);
+
+internal sealed record ChooseSkuRequestState(
+    string Stage,
+    string CustomerId,
+    IReadOnlyList<string> Candidates,
+    int Qty);
 
 internal sealed class CatalogService
 {
@@ -84,6 +94,93 @@ internal sealed class InstanceInfo
     public string Id { get; } =
         Environment.GetEnvironmentVariable("ROASTERY_INSTANCE_ID")
         ?? Environment.MachineName;
+}
+
+internal sealed class RequestStateProtector
+{
+    private static readonly JsonSerializerOptions JsonOptions =
+        new(JsonSerializerDefaults.Web);
+
+    private readonly byte[] _signingKey;
+
+    public RequestStateProtector(IConfiguration configuration)
+    {
+        var signingKey = configuration["RequestState:SigningKey"];
+        if (string.IsNullOrWhiteSpace(signingKey) || signingKey.Length < 32)
+        {
+            throw new InvalidOperationException(
+                "Set RequestState__SigningKey to at least 32 characters.");
+        }
+
+        _signingKey = Encoding.UTF8.GetBytes(signingKey);
+    }
+
+    public string Protect<T>(T state)
+        where T : class
+    {
+        var payload = JsonSerializer.SerializeToUtf8Bytes(state, JsonOptions);
+        var signature = HMACSHA256.HashData(_signingKey, payload);
+        return JsonSerializer.Serialize(
+            new SignedRequestState<T>(state, Base64UrlEncode(signature)),
+            JsonOptions);
+    }
+
+    public T Unprotect<T>(string signedState)
+        where T : class
+    {
+        SignedRequestState<T>? envelope;
+        try
+        {
+            envelope = JsonSerializer.Deserialize<SignedRequestState<T>>(
+                signedState,
+                JsonOptions);
+        }
+        catch (JsonException exception)
+        {
+            throw new McpException("requestState is not valid JSON.", exception);
+        }
+
+        if (envelope?.State is null || string.IsNullOrWhiteSpace(envelope.Signature))
+        {
+            throw new McpException("requestState is missing its state or signature.");
+        }
+
+        byte[] providedSignature;
+        try
+        {
+            providedSignature = Base64UrlDecode(envelope.Signature);
+        }
+        catch (FormatException exception)
+        {
+            throw new McpException("requestState has an invalid signature encoding.", exception);
+        }
+
+        var payload = JsonSerializer.SerializeToUtf8Bytes(envelope.State, JsonOptions);
+        var expectedSignature = HMACSHA256.HashData(_signingKey, payload);
+        if (!CryptographicOperations.FixedTimeEquals(expectedSignature, providedSignature))
+        {
+            throw new McpException("requestState signature validation failed.");
+        }
+
+        return envelope.State;
+    }
+
+    private static string Base64UrlEncode(ReadOnlySpan<byte> value) =>
+        Convert.ToBase64String(value)
+            .TrimEnd('=')
+            .Replace('+', '-')
+            .Replace('/', '_');
+
+    private static byte[] Base64UrlDecode(string value)
+    {
+        var padded = value
+            .Replace('-', '+')
+            .Replace('_', '/')
+            .PadRight(value.Length + ((4 - value.Length % 4) % 4), '=');
+        return Convert.FromBase64String(padded);
+    }
+
+    private sealed record SignedRequestState<T>(T State, string Signature);
 }
 
 internal static class RoasteryFormatting
