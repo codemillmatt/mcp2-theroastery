@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Text;
+using System.Text.Json;
 using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
@@ -10,9 +11,14 @@ namespace Roastery.Server;
 internal sealed class RoasteryTools(
     CatalogService catalog,
     OrderHistoryService history,
+    OrderService orders,
     RequestStateProtector requestStateProtector,
     InstanceInfo instance)
 {
+    private const decimal PriceChangeThreshold = 0.05m;
+    private const string SubstituteSku = "COL-HUILA-12";
+    private const string CancelSubstitution = "cancel";
+
     [McpServerTool(
         Name = "browse_catalog",
         Title = "Browse the coffee catalog",
@@ -62,11 +68,24 @@ internal sealed class RoasteryTools(
         ArgumentException.ThrowIfNullOrWhiteSpace(what);
         ArgumentOutOfRangeException.ThrowIfLessThan(quantity, 1);
 
-        if (!string.IsNullOrWhiteSpace(context.Params.RequestState))
+        if (string.IsNullOrWhiteSpace(context.Params.RequestState))
         {
-            throw new McpException("This requestState stage is not implemented yet.");
+            return BeginReorder(quantity);
         }
 
+        var state = requestStateProtector.Unprotect(context.Params.RequestState);
+        var stage = ReadRequiredString(state, "stage");
+        return stage switch
+        {
+            "choose-sku" => ContinueAfterSkuChoice(context, state),
+            "confirm-price" => ContinueAfterPriceConfirmation(context, state),
+            "choose-substitute" => ContinueAfterSubstitution(context, state),
+            _ => throw new McpException($"Unknown requestState stage '{stage}'."),
+        };
+    }
+
+    private string BeginReorder(int quantity)
+    {
         var customerId = OrderHistoryService.SeedCustomerId;
         var candidates = history.GetForCustomer(customerId)
             .Select(purchase => purchase.Sku)
@@ -124,6 +143,331 @@ internal sealed class RoasteryTools(
                 ["skuChoice"] = InputRequest.ForElicitation(elicitation),
             },
             requestState);
+    }
+
+    private string ContinueAfterSkuChoice(
+        RequestContext<CallToolRequestParams> context,
+        JsonElement stateElement)
+    {
+        var state = requestStateProtector.Deserialize<ChooseSkuRequestState>(stateElement);
+        ValidateChooseSkuState(state);
+
+        var response = GetElicitResult(context, "skuChoice");
+        if (!response.IsAccepted)
+        {
+            return Stopped($"the SKU choice was {response.Action}");
+        }
+
+        var selectedSku = ReadResponseString(response, "sku");
+        if (!state.Candidates.Contains(selectedSku, StringComparer.Ordinal))
+        {
+            throw new McpException("The selected SKU was not offered by the server.");
+        }
+
+        var product = catalog.FindBySku(selectedSku)
+            ?? throw new McpException($"Catalog SKU '{selectedSku}' no longer exists.");
+        var previousPurchase = history.FindLastPurchase(state.CustomerId, selectedSku)
+            ?? throw new McpException($"No purchase history exists for SKU '{selectedSku}'.");
+
+        if (!product.InStock)
+        {
+            RequestSubstitute(state, product);
+        }
+
+        var priceDelta = Math.Abs(product.Price - previousPurchase.PricePaid)
+            / previousPurchase.PricePaid;
+        if (priceDelta > PriceChangeThreshold)
+        {
+            RequestPriceConfirmation(state, product, previousPurchase);
+        }
+
+        return PlaceOrder(state.CustomerId, product, state.Qty, product.Price);
+    }
+
+    private string ContinueAfterPriceConfirmation(
+        RequestContext<CallToolRequestParams> context,
+        JsonElement stateElement)
+    {
+        var state = requestStateProtector.Deserialize<ConfirmPriceRequestState>(stateElement);
+        ValidateConfirmPriceState(state);
+
+        var response = GetElicitResult(context, "priceConfirm");
+        if (!response.IsAccepted)
+        {
+            return Stopped($"the price decision was {response.Action}");
+        }
+
+        if (!ReadResponseBoolean(response, "accept"))
+        {
+            return Stopped("the customer declined the new price");
+        }
+
+        var product = catalog.FindBySku(state.Sku)
+            ?? throw new McpException($"Catalog SKU '{state.Sku}' no longer exists.");
+        if (!product.InStock)
+        {
+            throw new McpException($"SKU '{state.Sku}' is no longer in stock.");
+        }
+        if (product.Price != state.QuotedUnitPrice)
+        {
+            throw new McpException(
+                $"SKU '{state.Sku}' changed price after it was quoted; start the reorder again.");
+        }
+
+        return PlaceOrder(
+            state.CustomerId,
+            product,
+            state.Qty,
+            state.QuotedUnitPrice);
+    }
+
+    private string ContinueAfterSubstitution(
+        RequestContext<CallToolRequestParams> context,
+        JsonElement stateElement)
+    {
+        var state = requestStateProtector.Deserialize<ChooseSubstituteRequestState>(stateElement);
+        ValidateSubstituteState(state);
+
+        var response = GetElicitResult(context, "substitute");
+        if (!response.IsAccepted)
+        {
+            return Stopped($"the substitution choice was {response.Action}");
+        }
+
+        var selection = ReadResponseString(response, "selection");
+        if (selection == CancelSubstitution)
+        {
+            return Stopped("the customer chose not to substitute another coffee");
+        }
+        if (!state.Candidates.Contains(selection, StringComparer.Ordinal))
+        {
+            throw new McpException("The selected substitute was not offered by the server.");
+        }
+
+        var product = catalog.FindBySku(selection)
+            ?? throw new McpException($"Substitute SKU '{selection}' no longer exists.");
+        if (!product.InStock)
+        {
+            throw new McpException($"Substitute SKU '{selection}' is no longer in stock.");
+        }
+
+        return PlaceOrder(state.CustomerId, product, state.Qty, product.Price);
+    }
+
+    private void RequestPriceConfirmation(
+        ChooseSkuRequestState state,
+        CatalogProduct product,
+        PreviousPurchase previousPurchase)
+    {
+        var title =
+            $"Order at the new price of {RoasteryFormatting.Money(product.Price)}? " +
+            $"(up from {RoasteryFormatting.Money(previousPurchase.PricePaid)})";
+        var elicitation = new ElicitRequestParams
+        {
+            Message = $"[{instance.Id}] The price changed after I looked up SKU {product.Sku}.",
+            RequestedSchema = new ElicitRequestParams.RequestSchema
+            {
+                Properties = new Dictionary<
+                    string,
+                    ElicitRequestParams.PrimitiveSchemaDefinition>
+                {
+                    ["accept"] = new ElicitRequestParams.BooleanSchema
+                    {
+                        Title = title,
+                        Description = "Choose whether to order at the current catalog price.",
+                    },
+                },
+                Required = ["accept"],
+            },
+        };
+        var requestState = requestStateProtector.Protect(
+            new ConfirmPriceRequestState(
+                "confirm-price",
+                state.CustomerId,
+                product.Sku,
+                product.Price,
+                state.Qty));
+
+        throw new InputRequiredException(
+            new Dictionary<string, InputRequest>
+            {
+                ["priceConfirm"] = InputRequest.ForElicitation(elicitation),
+            },
+            requestState);
+    }
+
+    private void RequestSubstitute(
+        ChooseSkuRequestState state,
+        CatalogProduct unavailableProduct)
+    {
+        var substitute = catalog.FindBySku(SubstituteSku)
+            ?? throw new InvalidOperationException($"Seed SKU '{SubstituteSku}' is missing.");
+        var elicitation = new ElicitRequestParams
+        {
+            Message =
+                $"[{instance.Id}] {unavailableProduct.Name} is out of stock. " +
+                "Choose a substitute or cancel.",
+            RequestedSchema = new ElicitRequestParams.RequestSchema
+            {
+                Properties = new Dictionary<
+                    string,
+                    ElicitRequestParams.PrimitiveSchemaDefinition>
+                {
+                    ["selection"] = new ElicitRequestParams.TitledSingleSelectEnumSchema
+                    {
+                        Title = "Substitute another coffee?",
+                        Description = "Choose the available substitute or cancel this reorder.",
+                        OneOf =
+                        [
+                            new ElicitRequestParams.EnumSchemaOption
+                            {
+                                Const = substitute.Sku,
+                                Title =
+                                    $"Colombia Huila 12oz — " +
+                                    RoasteryFormatting.Money(substitute.Price),
+                            },
+                            new ElicitRequestParams.EnumSchemaOption
+                            {
+                                Const = CancelSubstitution,
+                                Title = "Cancel this reorder",
+                            },
+                        ],
+                    },
+                },
+                Required = ["selection"],
+            },
+        };
+        var requestState = requestStateProtector.Protect(
+            new ChooseSubstituteRequestState(
+                "choose-substitute",
+                state.CustomerId,
+                unavailableProduct.Sku,
+                [substitute.Sku, CancelSubstitution],
+                state.Qty));
+
+        throw new InputRequiredException(
+            new Dictionary<string, InputRequest>
+            {
+                ["substitute"] = InputRequest.ForElicitation(elicitation),
+            },
+            requestState);
+    }
+
+    private string PlaceOrder(
+        string customerId,
+        CatalogProduct product,
+        int quantity,
+        decimal quotedUnitPrice)
+    {
+        var order = orders.Place(customerId, product, quantity, quotedUnitPrice);
+        return
+            $"Order {order.Id} placed for {order.Quantity} x {product.Name} ({product.Sku}).\n" +
+            $"Line total: {RoasteryFormatting.Money(order.Quantity * order.UnitPrice)}\n" +
+            $"Served by instance: {instance.Id}";
+    }
+
+    private string Stopped(string reason) =>
+        $"Reorder stopped because {reason}.\nServed by instance: {instance.Id}";
+
+    private static ElicitResult GetElicitResult(
+        RequestContext<CallToolRequestParams> context,
+        string responseKey)
+    {
+        if (context.Params.InputResponses is null
+            || !context.Params.InputResponses.TryGetValue(responseKey, out var inputResponse))
+        {
+            throw new McpException($"Missing input response '{responseKey}'.");
+        }
+
+        return inputResponse.Deserialize(InputResponse.ElicitResultJsonTypeInfo)
+            ?? throw new McpException($"Input response '{responseKey}' is invalid.");
+    }
+
+    private static string ReadResponseString(ElicitResult response, string propertyName)
+    {
+        if (response.Content is null
+            || !response.Content.TryGetValue(propertyName, out var value)
+            || value.ValueKind != JsonValueKind.String)
+        {
+            throw new McpException(
+                $"Accepted elicitation response is missing string property '{propertyName}'.");
+        }
+
+        return value.GetString()
+            ?? throw new McpException($"Response property '{propertyName}' cannot be null.");
+    }
+
+    private static bool ReadResponseBoolean(ElicitResult response, string propertyName)
+    {
+        if (response.Content is null
+            || !response.Content.TryGetValue(propertyName, out var value)
+            || value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            throw new McpException(
+                $"Accepted elicitation response is missing boolean property '{propertyName}'.");
+        }
+
+        return value.GetBoolean();
+    }
+
+    private static string ReadRequiredString(JsonElement value, string propertyName)
+    {
+        if (!value.TryGetProperty(propertyName, out var property)
+            || property.ValueKind != JsonValueKind.String)
+        {
+            throw new McpException($"requestState is missing string property '{propertyName}'.");
+        }
+
+        return property.GetString()
+            ?? throw new McpException($"requestState property '{propertyName}' cannot be null.");
+    }
+
+    private void ValidateChooseSkuState(ChooseSkuRequestState state)
+    {
+        var expectedCandidates = history.GetForCustomer(OrderHistoryService.SeedCustomerId)
+            .Select(purchase => purchase.Sku)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        if (state.Stage != "choose-sku"
+            || state.CustomerId != OrderHistoryService.SeedCustomerId
+            || state.Qty < 1
+            || !state.Candidates.SequenceEqual(expectedCandidates, StringComparer.Ordinal))
+        {
+            throw new McpException("requestState failed choose-sku validation.");
+        }
+    }
+
+    private void ValidateConfirmPriceState(ConfirmPriceRequestState state)
+    {
+        var product = catalog.FindBySku(state.Sku);
+        var purchase = history.FindLastPurchase(state.CustomerId, state.Sku);
+        if (state.Stage != "confirm-price"
+            || state.CustomerId != OrderHistoryService.SeedCustomerId
+            || state.Qty < 1
+            || product is null
+            || purchase is null
+            || state.QuotedUnitPrice != product.Price
+            || Math.Abs(product.Price - purchase.PricePaid) / purchase.PricePaid
+                <= PriceChangeThreshold)
+        {
+            throw new McpException("requestState failed confirm-price validation.");
+        }
+    }
+
+    private void ValidateSubstituteState(ChooseSubstituteRequestState state)
+    {
+        var original = catalog.FindBySku(state.OriginalSku);
+        if (state.Stage != "choose-substitute"
+            || state.CustomerId != OrderHistoryService.SeedCustomerId
+            || state.Qty < 1
+            || original is null
+            || original.InStock
+            || !state.Candidates.SequenceEqual(
+                [SubstituteSku, CancelSubstitution],
+                StringComparer.Ordinal))
+        {
+            throw new McpException("requestState failed choose-substitute validation.");
+        }
     }
 
     private static string FormatSkuChoice(

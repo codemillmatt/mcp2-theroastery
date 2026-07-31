@@ -31,6 +31,20 @@ internal sealed record ChooseSkuRequestState(
     IReadOnlyList<string> Candidates,
     int Qty);
 
+internal sealed record ConfirmPriceRequestState(
+    string Stage,
+    string CustomerId,
+    string Sku,
+    decimal QuotedUnitPrice,
+    int Qty);
+
+internal sealed record ChooseSubstituteRequestState(
+    string Stage,
+    string CustomerId,
+    string OriginalSku,
+    IReadOnlyList<string> Candidates,
+    int Qty);
+
 internal sealed class CatalogService
 {
     private static readonly IReadOnlyList<CatalogProduct> SeedProducts =
@@ -125,13 +139,12 @@ internal sealed class RequestStateProtector
             JsonOptions);
     }
 
-    public T Unprotect<T>(string signedState)
-        where T : class
+    public JsonElement Unprotect(string signedState)
     {
-        SignedRequestState<T>? envelope;
+        SignedRequestState<JsonElement>? envelope;
         try
         {
-            envelope = JsonSerializer.Deserialize<SignedRequestState<T>>(
+            envelope = JsonSerializer.Deserialize<SignedRequestState<JsonElement>>(
                 signedState,
                 JsonOptions);
         }
@@ -140,7 +153,9 @@ internal sealed class RequestStateProtector
             throw new McpException("requestState is not valid JSON.", exception);
         }
 
-        if (envelope?.State is null || string.IsNullOrWhiteSpace(envelope.Signature))
+        if (envelope is null
+            || envelope.State.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined
+            || string.IsNullOrWhiteSpace(envelope.Signature))
         {
             throw new McpException("requestState is missing its state or signature.");
         }
@@ -164,6 +179,11 @@ internal sealed class RequestStateProtector
 
         return envelope.State;
     }
+
+    public T Deserialize<T>(JsonElement state)
+        where T : class =>
+        state.Deserialize<T>(JsonOptions)
+        ?? throw new McpException($"requestState is not a valid {typeof(T).Name}.");
 
     private static string Base64UrlEncode(ReadOnlySpan<byte> value) =>
         Convert.ToBase64String(value)
