@@ -1,119 +1,70 @@
 # The Roastery: stateless MCP + MRTR
 
-A deliberately small MCP C# SDK 2.0 sample for the 2026-07-28 protocol revision.
-It exposes two tools, keeps HTTP stateless, and uses Multi Round-Trip Requests
-(MRTR) only when the server discovers information the model could not have known
-before calling the tool.
+A minimal C# sample for the MCP `2026-07-28` protocol revision. It demonstrates
+two ideas:
 
-## Run it locally
+1. Streamable HTTP requests are stateless.
+2. Multi Round-Trip Requests (MRTR) let a stateless tool ask the user for input.
+
+The server exposes one read-only tool, `get_reorder_quote`.
+
+## Run the server
 
 Prerequisite: .NET SDK 10.0.203 or newer.
 
-Start the server:
-
 ```bash
-export RequestState__SigningKey="$(openssl rand -hex 32)"
 dotnet run --project src/Roastery.Server
 ```
 
-In another terminal, run the native 2026-07-28 client:
+The MCP endpoint is `http://localhost:5233/mcp`. The repository's
+`.vscode/mcp.json` configures it for GitHub Copilot.
 
-```bash
-dotnet run --project src/Roastery.Client
-```
+## Try it in GitHub Copilot
 
-Choose `1` to see the price-change path, or `3` to see the out-of-stock
-substitution path. Add `--verbose` to print every HTTP request, raw
-`input_required` result, and signed `requestState`:
-
-```bash
-dotnet run --project src/Roastery.Client -- --verbose
-```
-
-The client makes one `CallToolAsync` call. The SDK handles the three tool POSTs
-needed to choose a SKU, answer the newly discovered price or stock question, and
-place the order.
-
-## Prove it across three replicas
-
-Prerequisites: Docker Compose and `openssl`.
-
-```bash
-export REQUEST_STATE_SIGNING_KEY="$(openssl rand -hex 32)"
-docker compose up --build --detach --wait
-dotnet run --project src/Roastery.Client -- \
-  --endpoint http://localhost:8080/mcp
-```
-
-HAProxy round-robins the three tool landings across three server replicas. The
-instance IDs in the two questions and final result should all differ. Stop the
-stack with:
-
-```bash
-docker compose down
-```
-
-## Inspect the raw wire
-
-The walkthrough requires `curl` and `jq`. It sends three plain POSTs: no
-`initialize`, no session header, and no client library.
-
-```bash
-./curl/reorder.sh price
-./curl/reorder.sh stock
-```
-
-The 2026-07-28 tool POST headers were derived from the shipped 2.0.0 client and
-then checked by removing each one:
-
-```http
-Accept: application/json, text/event-stream
-Content-Type: application/json
-MCP-Protocol-Version: 2026-07-28
-Mcp-Method: tools/call
-Mcp-Name: reorder
-```
-
-Omitting `Accept` returned 406; omitting the protocol, method, or name header
-returned 400. The request body also requires
-`_meta/io.modelcontextprotocol/protocolVersion` and a JSON object at
-`_meta/io.modelcontextprotocol/clientCapabilities`. `clientInfo` is optional.
-There is no `Mcp-Session-Id`.
-
-## What the tools do
-
-| Tool | Behavior |
-|---|---|
-| `browse_catalog` | Read-only catalog lookup with no round trips. |
-| `reorder` | Discovers an ambiguous order history, then a price change or stock-out, before placing an order. |
-
-The seed customer is intentionally hardcoded as `cust_001`; real identity would
-come from authentication. Catalog and order data are in memory to keep the
-sample focused. Protocol state does not hold application state.
-
-`requestState` crosses an untrusted client boundary. The server signs its
-readable JSON state with HMAC-SHA256, verifies the signature in constant time,
-and validates every stage before using it. All replicas must therefore share
-`RequestState__SigningKey`.
-
-## Down-level clients
-
-`reorder` checks `McpServer.IsMrtrSupported`. A stateless down-level client gets
-natural-language instructions to resend with `sku` and, when needed,
-`acceptPriceChange` instead of receiving a failing MRTR result.
-
-Empirical result on 2026-07-31: GitHub Copilot CLI 1.0.73 identified itself as
-`github-copilot-developer`, negotiated `2025-11-25`, and reported
-`IsMrtrSupported=false`. The native sample client negotiated `2026-07-28` and
-reported `IsMrtrSupported=true`.
-
-## Repository layout
+Start a new chat and ask:
 
 ```text
-src/Roastery.Server/  ASP.NET Core MCP server
-src/Roastery.Client/  native 2026-07-28 console client
-compose.yaml          three replicas plus HAProxy
-curl/reorder.sh       raw three-landing walkthrough
+Get a current reorder quote for my usual coffee.
 ```
 
-Both MCP package references are pinned explicitly to `2.0.0`.
+The server finds two coffees in the seeded customer's purchase history. GitHub
+Copilot presents those choices. After you select one, the same logical tool call
+finishes with a current quote. No order is placed.
+
+## What happens on the wire
+
+1. The client sends a stateless `tools/call` request.
+2. The tool discovers that it needs a choice and throws
+   `InputRequiredException`.
+3. The server returns an `input_required` result containing a form elicitation.
+4. The client presents the form and retries `tools/call` with `inputResponses`.
+5. The server recomputes the purchase history, validates the choice, and returns
+   the quote.
+
+The two HTTP requests are independent. There is no MCP session and no
+`Mcp-Session-Id`.
+
+This flow does not need `requestState`. The only client-provided value is the
+selected SKU, and the server validates it against freshly computed purchase
+history. Because the result is read-only, retrying it cannot duplicate a side
+effect.
+
+## Deliberate production boundaries
+
+The sample hardcodes one fake customer and binds to localhost. It intentionally
+omits authentication, persistence, rate limiting, and order placement so the
+stateless and MRTR code remains visible.
+
+A production tool that carries business state between rounds must treat
+`requestState` as attacker-controlled input. Protect it with HMAC or AEAD, bind
+it to the authenticated principal and original request, give it a short expiry,
+and enforce one-time consumption for non-idempotent operations. Domain data and
+idempotency records must live in shared durable storage when the server runs on
+multiple instances.
+
+Official guidance:
+
+- [MCP C# SDK: Multi Round-Trip Requests](https://csharp.sdk.modelcontextprotocol.io/v2/concepts/mrtr/mrtr.html)
+- [MCP specification: MRTR server requirements](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr#server-requirements-basic-workflow)
+- [MCP C# SDK: Identity and role propagation](https://csharp.sdk.modelcontextprotocol.io/v2/concepts/identity/identity.html)
+- [MCP C# SDK: Streamable HTTP security](https://csharp.sdk.modelcontextprotocol.io/v2/concepts/transports/transports.html#host-name-validation)

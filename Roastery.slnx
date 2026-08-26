@@ -1,6 +1,5 @@
 <Solution>
   <Folder Name="/src/">
-    <Project Path="src/Roastery.Client/Roastery.Client.csproj" />
     <Project Path="src/Roastery.Server/Roastery.Server.csproj" />
   </Folder>
 </Solution>

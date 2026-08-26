@@ -1,0 +1,9 @@
+{
+	"servers": {
+		"the-roastery": {
+			"url": "http://localhost:5233/mcp",
+			"type": "http"
+		}
+	},
+	"inputs": []
+}
